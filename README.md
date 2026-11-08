@@ -21,15 +21,7 @@
   <img alt="MIT license" src="https://img.shields.io/badge/license-MIT-3B82F6">
 </p>
 
-<!--
-  DEMO VIDEO. On github.com: edit this file, drag the .mp4 into the editor right here, and replace
-  the <a><img></a> block below with the link GitHub inserts (https://github.com/user-attachments/assets/…).
-  Storyline: 1) `./install.sh` in a terminal (Claude sign-in in the browser)  2) create a profile in Settings
-             3) a call: live transcript, a suggestion, the eye switching screen-share visibility
--->
-<p align="center">
-  <a href="#quick-start"><img src="docs/demo-placeholder.svg" width="820" alt="Demo: ./install.sh → your profile → a call with Closy"></a>
-</p>
+https://github.com/user-attachments/assets/503d7817-f222-4c8f-b62e-1e5d8974b48b
 
 ## What it does
 
