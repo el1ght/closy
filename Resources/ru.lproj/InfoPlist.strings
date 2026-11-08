@@ -1,0 +1,2 @@
+"NSMicrophoneUsageDescription" = "Closy распознаёт твою речь, если включён микрофон.";
+"NSAudioCaptureUsageDescription" = "Closy слушает звук звонка, чтобы распознать вопросы интервьюера.";

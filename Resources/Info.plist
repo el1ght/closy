@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleName</key><string>Closy</string>
+    <key>CFBundleDisplayName</key><string>Closy</string>
+    <key>CFBundleIdentifier</key><string>dev.closy.app</string>
+    <key>CFBundleExecutable</key><string>Closy</string>
+    <key>CFBundlePackageType</key><string>APPL</string>
+    <key>CFBundleIconFile</key><string>AppIcon</string>
+    <key>CFBundleShortVersionString</key><string>0.1.0</string>
+    <key>CFBundleVersion</key><string>1</string>
+    <key>LSMinimumSystemVersion</key><string>15.0</string>
+    <key>LSUIElement</key><true/>
+    <key>NSHighResolutionCapable</key><true/>
+    <key>CFBundleDevelopmentRegion</key><string>uk</string>
+    <key>CFBundleLocalizations</key><array><string>uk</string><string>ru</string><string>en</string></array>
+    <key>NSMicrophoneUsageDescription</key><string>Closy розпізнає твоє мовлення, якщо увімкнено мікрофон.</string>
+    <key>NSAudioCaptureUsageDescription</key><string>Closy слухає звук дзвінка, щоб розпізнати питання інтерв’юера.</string>
+</dict>
+</plist>

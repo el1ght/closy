@@ -1,0 +1,2 @@
+"NSMicrophoneUsageDescription" = "Closy recognizes your speech when the microphone is on.";
+"NSAudioCaptureUsageDescription" = "Closy listens to the call's audio to recognize the interviewer's questions.";

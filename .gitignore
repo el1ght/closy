@@ -1,0 +1,26 @@
+# Build output (SwiftPM, the app bundle, the downloaded Node.js and uv)
+.build/
+build/
+.swiftpm/
+*.xcodeproj/
+sidecar/node_modules/
+
+# macOS, editors, Python, local tool settings
+.DS_Store
+.vscode/
+.idea/
+__pycache__/
+*.pyc
+.claude/settings.local.json
+
+# Your Claude key
+.env
+.env.*
+!.env.example
+
+# Personal documents (CVs and the like) in the repository root never get committed
+/*.pdf
+/*.docx
+/*.doc
+/*.rtf
+/*.pages
