@@ -70,6 +70,8 @@ struct SettingsView: View {
 /// The same switch as the eye on the overlay, spelled out: what the others in the call see now.
 private struct ShareVisibilityRow: View {
     @EnvironmentObject var state: AppState
+    /// Showing Closy takes a second click within a few seconds, like ⌥-click on the overlay eye.
+    @State private var armed = false
 
     var body: some View {
         let on = state.visibleInShare
@@ -83,12 +85,19 @@ private struct ShareVisibilityRow: View {
                     .font(.system(size: 13, weight: .semibold))
                 Text(on
                      ? L("Собеседники видят островок и это окно, как любое другое. Пока так, вокруг островка красная рамка.")
-                     : L("В Zoom, Google Meet и Teams островок и это окно в демонстрацию не попадают, у тебя на экране всё как обычно. При каждом запуске Closy снова скрыт."))
+                     : L("В Zoom, Google Meet и Teams островок и это окно в демонстрацию не попадают, у тебя на экране всё как обычно. При каждом запуске Closy снова скрыт, а если демонстрация начнётся, пока он виден, он скроется сам."))
                     .font(.system(size: 11)).foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
             Spacer()
-            Button(on ? L("Скрыть от демонстрации") : L("Показать на демонстрации")) { state.visibleInShare.toggle() }
+            Button(on ? L("Скрыть от демонстрации") : armed ? L("Нажми ещё раз: Closy увидят все") : L("Показать на демонстрации")) {
+                if on { state.setVisibleInShare(false) }
+                else if armed { armed = false; state.setVisibleInShare(true) }
+                else {
+                    armed = true
+                    Task { try? await Task.sleep(nanoseconds: 4_000_000_000); armed = false }
+                }
+            }
         }
         .padding(10)
         .background(RoundedRectangle(cornerRadius: 8).fill(on ? Color.red.opacity(0.16) : Color.green.opacity(0.07)))
@@ -101,6 +110,8 @@ private struct ShareVisibilityRow: View {
 private struct ProfileTab: View {
     @EnvironmentObject var state: AppState
     @State private var field: ProfileField = .resume
+    /// The fifth segment: the profile's folders and files (not a text field).
+    @State private var showFolders = false
     @State private var text = ""
     @State private var name = ""
     @State private var role = ""
@@ -109,6 +120,7 @@ private struct ProfileTab: View {
     @State private var importError: String?
 
     private var profileID: String? { state.activeProfile?.id }
+    private var kind: ProfileKind { state.activeProfile?.kind ?? .interview }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -135,21 +147,46 @@ private struct ProfileTab: View {
 
             if let id = profileID {
                 HStack(spacing: 10) {
-                    TextField(L("Название (компания)"), text: $name).onSubmit { saveMeta(id) }
-                    TextField(L("Позиция (например, Senior Go Developer)"), text: $role).onSubmit { saveMeta(id) }
+                    // Each kind has its own prompt: a lab defense never gets the job-interview one.
+                    Picker("", selection: Binding(get: { kind }, set: { setKind(id, $0) })) {
+                        ForEach(ProfileKind.allCases) { Text($0.title).tag($0) }
+                    }
+                    .labelsHidden()
+                    .fixedSize()
+                    TextField(kind == .defense ? L("Название (работа)") : L("Название (компания)"), text: $name).onSubmit { saveMeta(id) }
+                    TextField(kind == .defense ? L("Предмет (например, Моделирование ИС)") : L("Позиция (например, Senior Go Developer)"), text: $role)
+                        .onSubmit { saveMeta(id) }
                 }
                 .textFieldStyle(.roundedBorder)
                 .onChange(of: name) { _, _ in saveMeta(id) }
                 .onChange(of: role) { _, _ in saveMeta(id) }
 
-                Picker("", selection: $field) {
-                    ForEach(ProfileField.allCases) { f in Text(f.title).tag(f) }
+                let language = state.settings.answerLanguage(for: state.activeProfile)
+                HStack(spacing: 10) {
+                    Picker(L("Язык ответа"), selection: Binding(get: { language }, set: { setLanguage(id, $0) })) {
+                        Text(L("Как в вопросе")).tag("auto"); Text("Українська").tag("uk"); Text("English").tag("en"); Text("Русский").tag("ru")
+                    }
+                    .fixedSize()
+                    Text(language == "auto"
+                         ? L("На языке, на котором распознан вопрос: годится, когда говорите на двух языках.")
+                         : L("Только на нём, даже если вопрос распознался на другом языке."))
+                        .font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(2)
+                }
+
+                Picker("", selection: Binding(get: { showFolders ? "folders" : field.rawValue }, set: { value in
+                    if value == "folders" { showFolders = true } else if let f = ProfileField(rawValue: value) { showFolders = false; field = f }
+                })) {
+                    ForEach(ProfileField.allCases) { f in Text(f.title(kind)).tag(f.rawValue) }
+                    Text(L("Папки")).tag("folders")
                 }
                 .pickerStyle(.segmented)
                 .labelsHidden()
 
+                if showFolders {
+                    FoldersPane(profiles: state.profiles, knowledge: state.knowledge, profileID: id)
+                } else {
                 HStack(alignment: .top) {
-                    Text(field.hint).font(.system(size: 11)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                    Text(field.hint(kind)).font(.system(size: 11)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                     Spacer()
                     Text(L("%@ симв.", "\(text.count)")).font(.system(size: 11).monospacedDigit()).foregroundStyle(.secondary)
                     Button(L("Импорт файла…")) { importFile(id) }
@@ -165,6 +202,7 @@ private struct ProfileTab: View {
                 if let importError { Text(importError).font(.system(size: 11)).foregroundStyle(.orange) }
                 Text(L("Изменения сохраняются сами и попадают в промпт со следующего вопроса. Смена профиля начинает новое собеседование."))
                     .font(.system(size: 11)).foregroundStyle(.secondary)
+                }
             } else {
                 Spacer()
                 Text(L("Нет профилей. Создай профиль под компанию, вставь резюме, которое туда отправлял, и легенду опыта."))
@@ -179,6 +217,9 @@ private struct ProfileTab: View {
             if let id = profileID { flush(id, old) }
             load(fieldOnly: true)
         }
+        .onChange(of: showFolders) { _, on in
+            if on, let id = profileID { flush(id, field) }
+        }
     }
 
     private func load(fieldOnly: Bool = false) {
@@ -192,6 +233,23 @@ private struct ProfileTab: View {
         guard var p = state.profiles.profile(id), p.name != name || p.role != role else { return }
         p.name = name.trimmed.isEmpty ? p.name : name
         p.role = role
+        state.profiles.saveMeta(p)
+        state.refreshPrompt()
+    }
+
+    /// A new kind is a new role, so it starts over like a profile switch: the answers given in the
+    /// old role must not reach the new one through the sidecar's history recap.
+    private func setKind(_ id: String, _ kind: ProfileKind) {
+        guard var p = state.profiles.profile(id), p.kind != kind else { return }
+        p.kind = kind
+        state.profiles.saveMeta(p)
+        state.newInterview() // rebuilds the prompt too
+    }
+
+    /// Applies from the next answer; the conversation goes on.
+    private func setLanguage(_ id: String, _ language: String) {
+        guard var p = state.profiles.profile(id), p.answerLanguage != language else { return }
+        p.answerLanguage = language
         state.profiles.saveMeta(p)
         state.refreshPrompt()
     }
@@ -225,6 +283,135 @@ private struct ProfileTab: View {
         } catch {
             importError = error.localizedDescription
         }
+    }
+}
+
+/// Profile → Папки: whole folders (and single files) of the candidate's own material, too much for
+/// the text fields. Closy reads the text out of them itself (see `KnowledgeStore`).
+private struct FoldersPane: View {
+    @EnvironmentObject var state: AppState
+    @ObservedObject var profiles: ProfileStore
+    @ObservedObject var knowledge: KnowledgeStore
+    let profileID: String
+
+    private var entries: [String] { profiles.profile(profileID)?.folders ?? [] }
+    private var snapshot: KnowledgeSnapshot? { knowledge.snapshot.flatMap { $0.key.profile == profileID ? $0 : nil } }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .top) {
+                Text(L("Целые папки или отдельные файлы с твоими материалами: заметки, истории, доки проектов, подготовка к собеседованиям. Closy сам достаёт текст из md, txt, pdf, docx, html и кода и замечает изменения. В сами папки он ничего не пишет."))
+                    .font(.system(size: 11)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                Spacer()
+                Button(L("Добавить папку или файл…")) { add() }
+            }
+
+            if entries.isEmpty {
+                Spacer()
+                Text(L("Пока ничего не добавлено.")).foregroundStyle(.secondary).frame(maxWidth: .infinity)
+                Spacer()
+            } else {
+                ScrollView {
+                    VStack(spacing: 0) {
+                        ForEach(Array(entries.enumerated()), id: \.element) { i, path in
+                            row(i, path)
+                            if i < entries.count - 1 { Divider() }
+                        }
+                    }
+                }
+                .background(RoundedRectangle(cornerRadius: 8).fill(Color.white.opacity(0.05)))
+            }
+
+            HStack(spacing: 10) {
+                Picker(L("Сразу в промпте"), selection: $state.settings.knowledgeChars) {
+                    Text(L("ничего")).tag(0)
+                    ForEach([50_000, 100_000, 200_000, 400_000], id: \.self) { Text(L("%@ тыс. симв.", "\($0 / 1000)")).tag($0) }
+                }
+                .frame(maxWidth: 320)
+                if knowledge.scanning { ProgressView().controlSize(.small) }
+                Spacer()
+                Button(L("Текстовая копия")) { if let root = snapshot?.root { NSWorkspace.shared.open(root) } }
+                    .disabled(snapshot?.files.isEmpty ?? true)
+            }
+            Text(summary).font(.system(size: 11)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    private func row(_ i: Int, _ path: String) -> some View {
+        let info = snapshot?.folders.first { $0.path == path }
+        return HStack(spacing: 8) {
+            Image(systemName: info?.isFile == true ? "doc.text" : "folder").foregroundStyle(.secondary).frame(width: 18)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(path.replacingOccurrences(of: NSHomeDirectory(), with: "~"))
+                    .font(.system(size: 12)).lineLimit(1).truncationMode(.middle)
+                Text(stats(info)).font(.system(size: 11)).foregroundStyle(info?.found == false ? Color.orange : Color.secondary)
+            }
+            Spacer()
+            Group {
+                Button { move(i, by: -1) } label: { Image(systemName: "arrow.up") }.disabled(i == 0).help(L("Выше: раньше попадает в промпт"))
+                Button { move(i, by: 1) } label: { Image(systemName: "arrow.down") }.disabled(i == entries.count - 1)
+                Button { NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: path)]) } label: { Image(systemName: "magnifyingglass") }
+                    .help(L("Показать в Finder"))
+                Button { remove(i) } label: { Image(systemName: "xmark") }.help(L("Убрать из профиля (сами файлы не трогаются)"))
+            }
+            .buttonStyle(.borderless)
+        }
+        .padding(.horizontal, 10).padding(.vertical, 7)
+    }
+
+    private func stats(_ f: KnowledgeFolder?) -> String {
+        guard let f else { return L("читаю…") }
+        if !f.found { return L("не найдено: папку переместили или удалили?") }
+        if f.alreadyIncluded { return L("уже входит в папку выше") }
+        var s = L("файлов с текстом: %@, %@ тыс. симв., в промпте: %@", "\(f.files)", "\(f.chars / 1000)", "\(f.inPrompt)")
+        if f.duplicates > 0 { s += L(", копий пропущено: %@", "\(f.duplicates)") }
+        let skipped = f.unsupported + f.noText + f.tooBig + f.failed
+        if skipped > 0 { s += L(", без текста или другого формата: %@", "\(skipped)") }
+        if f.capped { s += L(", прочитаны первые %@ файлов", "\(KnowledgeScanner.maxFiles)") }
+        return s
+    }
+
+    private var summary: String {
+        let order = L("Что выше в списке, попадает в промпт первым; в папке сначала заметки (md, txt, docx), потом PDF и HTML, самые свежие вперёд, копии одного текста пропускаются.")
+        guard let s = snapshot, !entries.isEmpty else { return order }
+        let rest = s.rest.count
+        let head = L("В промпте файлов: %@, %@ тыс. симв.", "\(s.inPrompt.count)", "\(s.inPromptChars / 1000)")
+        let tail = rest == 0
+            ? L("Поместилось всё.")
+            : L("Остальные (%@) модель для скриншотов и «!вопроса» ищет сама; быстрые устные ответы видят только то, что в промпте.", "\(rest)")
+        return [head, tail, order, L("Больше в промпте: точнее быстрые ответы, но первый ответ после изменений дольше, а лимит подписки уходит быстрее.")].joined(separator: " ")
+    }
+
+    private func save(_ list: [String]) {
+        profiles.setFolders(list, for: profileID)
+        state.refreshPrompt()
+    }
+
+    private func add() {
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = true
+        panel.allowsMultipleSelection = true
+        panel.prompt = L("Добавить")
+        guard panel.runModal() == .OK else { return }
+        var list = entries
+        for url in panel.urls where !list.contains(url.path) { list.append(url.path) }
+        save(list)
+    }
+
+    private func move(_ i: Int, by step: Int) {
+        var list = entries
+        let j = i + step
+        guard list.indices.contains(i), list.indices.contains(j) else { return }
+        list.swapAt(i, j)
+        save(list)
+    }
+
+    private func remove(_ i: Int) {
+        var list = entries
+        guard list.indices.contains(i) else { return }
+        list.remove(at: i)
+        save(list)
     }
 }
 
@@ -362,9 +549,8 @@ private struct AssistantTab: View {
                 Picker(L("Длина"), selection: $state.settings.answerLength) {
                     Text(L("Кратко")).tag("short"); Text(L("Нормально")).tag("normal"); Text(L("Подробно")).tag("long")
                 }.pickerStyle(.segmented)
-                Picker(L("Язык ответа"), selection: $state.settings.answerLanguage) {
-                    Text(L("Как в вопросе")).tag("auto"); Text("Українська").tag("uk"); Text("Русский").tag("ru"); Text("English").tag("en")
-                }.pickerStyle(.segmented)
+                Text(L("Язык ответа выбирается в профиле: Настройки → Профиль."))
+                    .font(.system(size: 11)).foregroundStyle(.secondary)
             }
             Section(L("Распознавание речи (локально)")) {
                 Picker(L("Движок"), selection: $state.settings.sttEngine) {

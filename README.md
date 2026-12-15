@@ -29,7 +29,7 @@ https://github.com/user-attachments/assets/503d7817-f222-4c8f-b62e-1e5d8974b48b
 - **Suggests what to say.** Key points plus a ready answer in the first person, built from your profile: your experience, the stories behind it, the context of the call and your notes. It follows the language of the conversation and avoids the usual AI phrasing.
 - **Sees the screen in Screen mode.** Switch the top bar from Auto to Screen, and every hint, spoken or typed, goes with a screenshot: the task and your code (an editor, a shared coding pad) or a whiteboard. The question and the screen arrive together, so you get the solution, the next step or the fix for the line that is wrong. The model tells code from system design by itself.
 - **Live coding in steps** (Settings → Assistant → “Code in steps”, on by default). The first hint on a task gives the clarifying questions, the approach, a plan of 3–5 build stages and only stage 1; each next `⌥⌘↩` reads your editor on the screenshot and adds the next stage (“Stage 2 of 4: what it adds and why”) right after where you stopped, so you can follow how the solution is built. A wrong line you typed comes first as “Fix”, and a finished solution gets “Done” with test cases to walk through and the complexity.
-- **You choose whether it is in your screen share.** The eye on the overlay: green and crossed out, the overlay stays out of Zoom, Google Meet and Teams captures while you see it as usual; a red eye, it is shared like any window, and a thin red edge runs around the overlay as a reminder. Every launch starts hidden.
+- **You choose whether it is in your screen share.** The eye on the overlay: green and crossed out, the overlay stays out of Zoom, Google Meet and Teams captures while you see it as usual; a red eye, it is shared like any window, and a thin red edge runs around the overlay as a reminder. Every launch starts hidden, showing it takes ⌥-click, and a screen share that starts while it is shown hides it again.
 - **Never steals focus.** Its buttons work without activating the window, the browser keeps the keyboard, and everything has a global hotkey.
 - **Runs on your own Claude account,** through your Claude Code sign-in. A small meter shows how much of your plan is used, so it does not run out mid-call.
 - **Fact check** of the latest topic (and of the screen in Screen mode): who got what wrong and how to put it right politely.
@@ -106,9 +106,13 @@ A profile is everything Closy knows about you for one company or project. The ac
 | Job | `job.md` | the context of the calls: the company, product, role, stack and team |
 | Notes | `notes.md` | salary expectations, notice period, what not to say, tone |
 
+**Kind:** each profile is a **Job interview** (the default) or a **Work defense**: defending your own lab, coursework or project before a teacher. The kinds have separate system prompts. A defense gets no resume, vacancy, salary or "invent the experience" rules. The four tabs become Work, How I did it, Assignment and Notes, and the files of the work are the canon. Both kinds share the injection rules, the answer format and the request modes. Facts never cross profiles: the prompt is built from the active profile only, each profile has its own text copy of its folders, and switching the profile or its kind starts a new session with an empty history.
+
+**Answer language:** each profile has its own. **As in the question** (the default) answers in the language the question was recognized in, for calls that switch between languages. A fixed language (Українська, English, Русский) answers only in that one, even when speech recognition writes the question in another language. Phonon picks the language itself and cannot be told one, so a Ukrainian question sometimes comes out as English words. Saved in `profile.json` as `"answerLanguage"`.
+
 **In the app:** Settings (`⌥⌘,`) → Profile → **New**. Fill in the four tabs; **Import file…** takes PDF, DOCX, RTF, TXT and Markdown. **Duplicate** starts a new company from the same story. Changes save themselves and apply from the next question.
 
-**As files:** each profile is a folder in `~/Library/Application Support/Closy/profiles/`, holding `profile.json` (`{"name", "role"}`) and the four Markdown files. Start from the template in [`examples/profile`](examples/profile):
+**As files:** each profile is a folder in `~/Library/Application Support/Closy/profiles/`, holding `profile.json` (`{"name", "role", "kind", "folders"}`, kind `interview` or `defense`) and the four Markdown files. Start from the template in [`examples/profile`](examples/profile):
 
 ```sh
 cp -R examples/profile ~/Library/Application\ Support/Closy/profiles/acme
@@ -116,6 +120,21 @@ open ~/Library/Application\ Support/Closy/profiles/acme      # edit the four .md
 ```
 
 Then open Settings (`⌥⌘,`): the profile list is re-read every time Settings opens. Edits to the Markdown files apply from the next question, even mid-call.
+
+### Folders
+
+When your material does not fit into four text fields (stories, notes, project docs, interview prep, a pile of CV versions), point the profile at whole folders instead: Settings → Profile → **Folders** → **Add folder or file…**. The paths are saved in `profile.json` as `"folders": ["/Users/you/notes", …]`.
+
+- **What is read:** Markdown, plain text, PDF, DOCX/DOC/RTF/ODT, HTML and source code. Images, spreadsheets and scanned PDFs without a text layer are skipped. Hidden files and folders such as `node_modules` or `build` are ignored. Closy never writes to your folders.
+- **Text copy:** the extracted text goes into `~/Library/Application Support/Closy/knowledge/<profile id>/`. Only changed files are read again, and edits apply from the next question.
+- **What goes into the prompt:** files are added until the size set under **Straight into the prompt** is reached (200K characters by default). The order is:
+  - entries in list order, so put the most important folder or file on top;
+  - within a folder, notes (md, txt, docx) before PDF and HTML, newest first;
+  - code and data last.
+
+  A file whose text is mostly in the prompt already, such as a PDF and the HTML it was printed from, is skipped as a copy.
+- **The rest:** the deep model (screenshots, `!question`, **Smart**) can search the text copy itself with Read/Grep/Glob, at most 4 calls per answer, and only inside that copy. The overlay shows `searching the files: …` meanwhile. Fast spoken answers only see what is in the prompt, because a search would add seconds before the first word.
+- **Cost:** a bigger prompt makes fast answers more accurate. The first answer after a change takes longer while the prompt is cached again, and the plan limit runs out faster. Measured with haiku and the prompt cached: first token 0.67–0.69 s without folders, 0.74–0.87 s with 450K characters. The first answer after a change: 1.6 s without folders, 3.5 s with 450K characters.
 
 **What makes answers good:** real numbers and names in the backstory, your own wording (answers borrow it), and short stories for the classic behavioral questions (conflict, failure, proudest project). Without such a story Closy invents a plausible one and marks the invented parts with ⚠.
 
@@ -152,9 +171,11 @@ The eye on the top bar answers one question: **is Closy in my screen share right
 | green, crossed out (every launch starts here) | do not see the overlay or Settings in Zoom, Google Meet, Teams | see everything as usual |
 | red | see the overlay and Settings like any other window | see a thin red edge around the overlay |
 
-Click it to switch; a one-line notice confirms what changed. The same switch, spelled out, is at the top of Settings. There is no hotkey for it on purpose: showing Closy is always a deliberate click.
+A click hides Closy; **showing it takes ⌥-click**, and in Settings a second click. The eye sits on the bar that drags the window, so a press meant to drag used to switch Closy into the share without the window moving. On 02.12.2026 a teacher saw the overlay in a Zoom share that ran through ScreenCaptureKit, where a hidden window is left out. That switch was not logged then, so this is the likeliest cause, not a proven one. A one-line notice confirms every change, and the session log records it. There is no hotkey for it on purpose.
 
-How “hidden” works, measured on macOS 15.5 (04.11.2026):
+**Closy also watches for shares.** When any app starts streaming the screen (Zoom, Meet, Teams, a recorder), the overlay says “Screen share in progress: Closy is hidden”. If Closy was shown at that moment, it hides itself first.
+
+How “hidden” works, measured on macOS 15.5 (04.11.2026; Zoom 7.1.9 checked 02.12.2026 from its own log: it shares through ScreenCaptureKit):
 
 | Method (Settings → Stealth) | Zoom, Meet, Teams (ScreenCaptureKit) | Apps on the legacy capture API | Your own display during a share |
 |---|---|---|---|
@@ -164,7 +185,8 @@ How “hidden” works, measured on macOS 15.5 (04.11.2026):
 
 - Apple calls `sharingType = .none` legacy, so re-check after macOS updates: Settings → Stealth → self-test, or `~/Applications/Closy.app/Contents/MacOS/Closy --stealth-test` from a terminal with Screen Recording access.
 - Sharing a **window** instead of the whole screen keeps the overlay out of the frame whatever API the app uses.
-- The overlay has no menus, popovers or tooltips: each would be a separate window, outside these rules.
+- Every window of the app is kept out of capture, not only the overlay and Settings: pop-up menus (the pickers in Settings), tooltips, the folder picker and alerts are windows of their own and are shared by default. A guard checks them every 0.1 s, catches a menu about 1 ms after it opens, and, while someone captures, asks WindowServer directly. `--share-guard-test` checks all of this.
+- The overlay itself has no menus, popovers or tooltips.
 
 The full research, including why the grey rectangle happened, is in [docs/research.md](docs/research.md).
 
@@ -189,7 +211,8 @@ screen ─▶ ScreenCaptureKit (without Closy's windows) ───┤
 | `Sources/Closy/Audio.swift` | process tap, microphone, resampling, VAD |
 | `Sources/Closy/Phonon.swift` + `stt/` | Phonon-2.5, its Python environment (uv, pinned versions), language detection by text |
 | `Sources/Closy/Transcriber.swift` | Whisper (the alternative engine) |
-| `Sources/Closy/Stealth.swift` | keeping windows out of capture (or not, the eye), self-test, screenshots |
+| `Sources/Closy/Stealth.swift` | keeping windows out of capture (or not, the eye), the guard over every window and share detection, self-test, screenshots |
+| `Sources/Closy/ShareGuardTest.swift` | `--share-guard-test` |
 | `Sources/Closy/Overlay.swift` | the overlay |
 | `Sources/Closy/Localization.swift` | interface text in Ukrainian, Russian and English |
 | `install.sh`, `scripts/build.sh` | setup, the build, the bundled Node.js and uv |
@@ -201,6 +224,7 @@ By default, spoken answers come from **Haiku** (fast, first word in about 1 s) a
 Everything stays on your Mac, in `~/Library/Application Support/Closy/`:
 
 - `profiles/<id>/` — profiles (see above);
+- `knowledge/<id>/` — the text copy of a profile's folders, rebuilt from them at any time;
 - `sessions/*.md` — call logs: what was said, the suggestions, and timings;
 - `phonon-venv/`, `python/` — the speech engine's Python environment;
 - `settings.json`.
@@ -224,6 +248,7 @@ Command-line checks without a call:
 ```sh
 APP=~/Applications/Closy.app/Contents/MacOS/Closy
 $APP --stealth-test                              # what each capture path sees
+$APP --share-guard-test                          # menus and stray windows hidden; a share hides Closy
 $APP --replay recording.wav                      # the whole chain on a recording, in real time
 $APP --transcribe phrase.wav --engine phonon     # or --engine whisper
 $APP --snapshot /tmp/closy                       # the overlay as PNGs (screenshots never show it)

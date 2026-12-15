@@ -14,6 +14,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         installMenu()
         state.openSettings = { [weak self] in self?.openSettings() }
         state.applyStealth() // before any window exists: hidden from screen shares
+        Stealth.startGuard() // every window of the app, menus and panels included; watches for shares
         overlay = OverlayController(state: state)
         state.boot()
         overlay.setVisible(true)
@@ -112,6 +113,7 @@ if CommandLine.arguments.contains("--stealth-test") {
     let app = NSApplication.shared
     app.setActivationPolicy(.accessory)
     Task { @MainActor in
+        Stealth.startGuard() // as in the app: the self-test's control squares must stay capturable
         for mode in Stealth.Mode.allCases {
             Stealth.mode = mode
             let r = await Stealth.selfTest()
@@ -119,6 +121,15 @@ if CommandLine.arguments.contains("--stealth-test") {
         }
         exit(0)
     }
+    app.run()
+}
+
+/// `Closy --share-guard-test`: the guard that keeps every window out of capture and hides Closy
+/// when a share starts (see `ShareGuardTest`).
+if CommandLine.arguments.contains("--share-guard-test") {
+    let app = NSApplication.shared
+    app.setActivationPolicy(.accessory)
+    Task { @MainActor in exit(await ShareGuardTest.run()) }
     app.run()
 }
 

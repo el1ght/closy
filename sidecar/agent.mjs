@@ -6,7 +6,9 @@
 // falls back to its own /login. See Sources/Closy/Credentials.swift.
 //
 // stdin  (one JSON per line):
-//   {op:"configure", system, tiers:{fast:{model,effort,thinking?}, deep:{...}}, claudePath, cwd}
+//   {op:"configure", system, tiers:{fast:{model,effort,thinking?,lookup?}, deep:{...}}, claudePath, cwd, files?}
+//                                      files: the plain-text mirror of the profile's folders; a tier
+//                                      with lookup:true gets Read/Grep/Glob over it and nothing else
 //   {op:"ask", id, tier:"fast"|"deep", content: string | ContentBlock[]}   (images: base64 JPEG blocks)
 //   {op:"cancel", id}
 //   {op:"reset"}                       forget the interview history, restart sessions
@@ -15,6 +17,7 @@
 // stdout (one JSON per line):
 //   {ev:"ready"} {ev:"session", tier, model} {ev:"delta", id, text}
 //   {ev:"thinking", id, text}          summarized reasoning (tiers configured with thinking:true)
+//   {ev:"lookup", id, tool, what}      a lookup tier is searching the candidate's files (allowed calls only)
 //   {ev:"done", id, ms, ttft, cancelled} {ev:"error", id?, message, kind?} {ev:"log", message}
 //   {ev:"limits", status, windows:{five_hour:{used, resetsAt, status}, seven_day:{...}}}
 //                                      plan usage (0–1) from the rate-limit headers of the answers;
@@ -28,12 +31,18 @@
 // that has not seen some turns (a fresh one, or the other tier) gets them as a recap in front of
 // its next message, so both tiers stay consistent with what was already said.
 import { query } from '@anthropic-ai/claude-agent-sdk';
+import fs from 'node:fs';
+import path from 'node:path';
 import readline from 'node:readline';
 
 const MAX_TURNS_PER_SESSION = 80;
 const RECAP_ENTRIES = 40;
 const RECAP_ENTRY_CHARS = 1500;
 const IDLE_TIMEOUT_MS = 90_000;
+// Lookups in the candidate's files per answer. The prompt asks for at most 3; the 4th is a margin,
+// the 5th is denied with "answer now", so a search cannot eat the interviewer's patience.
+const MAX_LOOKUPS = 4;
+const LOOKUP_TOOLS = ['Read', 'Grep', 'Glob'];
 
 const send = (obj) => process.stdout.write(JSON.stringify(obj) + '\n');
 const log = (message) => send({ ev: 'log', message: String(message).slice(0, 2000) });
@@ -80,6 +89,10 @@ class Session {
     this.dead = false;
     this.input = channel();
     const t = config.tiers[tier];
+    // The lookup tier works in the mirror (relative paths and a bare Grep land there); the hook
+    // below is what keeps it there: every call is checked, whatever the permission rules say.
+    this.root = t.lookup && config.files ? realpath(config.files) : null;
+    const guard = (input) => this.guard(input);
     this.q = query({
       prompt: this.input,
       options: {
@@ -92,19 +105,50 @@ class Session {
         // before behavioral stories, and the first word came 0.5–1 s later (04.11.2026).
         thinking: t.thinking === true ? { type: 'adaptive', display: 'summarized' }
           : t.thinking === false ? { type: 'disabled' } : undefined,
-        tools: [],
+        tools: this.root ? LOOKUP_TOOLS : [],
+        allowedTools: this.root ? LOOKUP_TOOLS : undefined,
+        hooks: this.root ? { PreToolUse: [{ hooks: [guard] }] } : undefined,
         settingSources: [],
         persistSession: false,
         includePartialMessages: true,
         strictMcpConfig: true,
         permissionMode: 'dontAsk',
-        cwd: config.cwd,
+        cwd: this.root || config.cwd,
         pathToClaudeCodeExecutable: config.claudePath || undefined,
         env: { ...process.env, CLAUDE_CODE_DISABLE_AUTO_MEMORY: '1', ENABLE_CLAUDEAI_MCP_SERVERS: 'false' },
         stderr: (d) => { const s = String(d).trim(); if (s) log(`[${tier}] ${s}`); },
       },
     });
     this.pump();
+  }
+
+  /**
+   * PreToolUse for the lookup tier: only Read/Grep/Glob, only inside the mirror, at most
+   * MAX_LOOKUPS per answer. A denial's reason goes back to the model as the tool result.
+   */
+  async guard(input) {
+    const name = input.tool_name;
+    const ti = input.tool_input || {};
+    const decide = (permissionDecision, reason) => {
+      if (permissionDecision === 'deny') log(`[${this.tier}] denied ${name} ${JSON.stringify(ti).slice(0, 300)}: ${reason}`);
+      return { hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision, ...(reason ? { permissionDecisionReason: reason } : {}) } };
+    };
+    if (!this.root || !LOOKUP_TOOLS.includes(name)) return decide('deny', 'Only Read, Grep and Glob over the candidate files are available.');
+    const target = name === 'Read' ? ti.file_path : ti.path;
+    const pattern = name === 'Glob' ? ti.pattern : ti.glob;
+    const escapes = (p) => typeof p === 'string' && p.split(/[\\/]/).includes('..');
+    if ((name === 'Read' && !target) || !inside(this.root, target) || escapes(pattern)
+        || (name === 'Glob' && typeof pattern === 'string' && path.isAbsolute(pattern) && !inside(this.root, pattern))) {
+      return decide('deny', `Only the candidate files under ${this.root} can be read.`);
+    }
+    const turn = this.turn;
+    if (turn) {
+      turn.lookups = (turn.lookups || 0) + 1;
+      if (turn.lookups > MAX_LOOKUPS) return decide('deny', 'No more lookups for this answer. Answer now from what you already have.');
+      const what = name === 'Read' ? path.relative(this.root, path.resolve(this.root, target)) : String(ti.pattern ?? '');
+      if (turn.record) send({ ev: 'lookup', id: turn.id, tool: name, what: what.slice(0, 200) });
+    }
+    return decide('allow');
   }
 
   async pump() {
@@ -266,7 +310,21 @@ function sendLimits(info) {
 
 function sessionKey(tier) {
   const t = config.tiers[tier];
-  return JSON.stringify([config.system, t.model, t.effort, t.thinking ?? null, config.claudePath, config.cwd]);
+  return JSON.stringify([config.system, t.model, t.effort, t.thinking ?? null, config.claudePath, config.cwd,
+    t.lookup && config.files ? config.files : null]);
+}
+
+function realpath(p) {
+  try { return fs.realpathSync.native(p); } catch { return path.resolve(p); }
+}
+
+/** Whether `p` (relative to `root`, or absolute; empty: the tool's default, the root) stays in it. */
+function inside(root, p) {
+  if (p === undefined || p === null || p === '') return true;
+  if (typeof p !== 'string') return false;
+  const abs = path.resolve(root, p);
+  const real = fs.existsSync(abs) ? realpath(abs) : abs; // a symlink cannot lead out
+  return real === root || real.startsWith(root + path.sep);
 }
 
 function getSession(tier) {
@@ -302,7 +360,7 @@ function prewarm() {
 async function handle(msg) {
   switch (msg.op) {
     case 'configure': {
-      config = { system: msg.system, tiers: msg.tiers, claudePath: msg.claudePath, cwd: msg.cwd };
+      config = { system: msg.system, tiers: msg.tiers, claudePath: msg.claudePath, cwd: msg.cwd, files: msg.files || null };
       clearTimeout(prewarmTimer); // a burst of edits in Settings must not spawn a process per keystroke
       prewarmTimer = setTimeout(prewarm, 800); // sessions with a stale key are replaced; history survives
       send({ ev: 'ready' });
@@ -324,7 +382,10 @@ async function handle(msg) {
       history = [];
       for (const s of [...sessions.values()]) s.close();
       sessions.clear();
-      if (config) prewarm();
+      // Not at once: a profile switch sends reset, then the new profile's configure. Starting now
+      // would spawn sessions with the old profile's prompt only to replace them a moment later.
+      clearTimeout(prewarmTimer);
+      if (config) prewarmTimer = setTimeout(prewarm, 800);
       break;
     }
     default:

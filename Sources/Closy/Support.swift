@@ -12,6 +12,8 @@ enum AppPaths {
     static var models: URL { ensure(support.appendingPathComponent("models", isDirectory: true)) }
     static var agentCwd: URL { ensure(support.appendingPathComponent("agent-cwd", isDirectory: true)) }
     static var sessions: URL { ensure(support.appendingPathComponent("sessions", isDirectory: true)) }
+    /// Plain-text mirrors of the profiles' folders (see `KnowledgeStore`).
+    static var knowledge: URL { ensure(support.appendingPathComponent("knowledge", isDirectory: true)) }
     static var settingsFile: URL { support.appendingPathComponent("settings.json") }
 
     /// The bundled sidecar, or `CLOSY_AGENT` (dev override).
@@ -93,6 +95,8 @@ struct AppSettings: Codable, Equatable {
     /// short | normal | long
     var answerLength = "normal"
     /// auto (language of the question) | uk | en
+    /// The app-wide answer language from before it moved into the profile (30.11.2026): now only
+    /// the fallback for a profile that has not chosen one.
     var answerLanguage = "auto"
     /// auto | coding | design (see `InterviewMode`); sent with every turn, not in the system
     /// prompt, so switching it mid-call keeps the warm sessions.
@@ -138,6 +142,9 @@ struct AppSettings: Codable, Equatable {
     var overlayOrigin: [Double]? = nil
 
     var activeProfileID: String? = nil
+    /// How much of the profile's folders goes into the prompt, in characters (the newest files
+    /// first); the rest the deep model looks up itself. See `KnowledgeStore`.
+    var knowledgeChars = 200_000
     /// Interface language: "uk" (default) | "ru" | "en". See `Loc`.
     var uiLanguage = "uk"
 
@@ -187,26 +194,54 @@ struct AppSettings: Codable, Equatable {
         }
         overlayWidth = v(.overlayWidth, d.overlayWidth); overlayHeight = v(.overlayHeight, d.overlayHeight)
         overlayOrigin = v(.overlayOrigin, d.overlayOrigin); activeProfileID = v(.activeProfileID, d.activeProfileID)
+        knowledgeChars = v(.knowledgeChars, d.knowledgeChars)
         uiLanguage = v(.uiLanguage, d.uiLanguage)
     }
 }
 
+extension AppSettings {
+    /// The answer language for this profile: its own choice, else the old app-wide one.
+    func answerLanguage(for profile: Profile?) -> String { profile?.answerLanguage ?? answerLanguage }
+}
+
 // MARK: - Profiles
 //
-// One folder per target company: profile.json ({"name", "role"}) + resume.md, backstory.md,
-// job.md, notes.md (see examples/profile in the repository).
+// One folder per target company: profile.json ({"name", "role", "kind", "folders"}) + resume.md,
+// backstory.md, job.md, notes.md (see examples/profile in the repository). "folders" are absolute
+// paths of the candidate's own folders of material (see `KnowledgeStore`). "kind" picks the prompt:
+// a job interview (the default) or the defense of one's own lab or coursework (see `ProfileKind`).
 // The files are the source of truth, so they can also be edited in any editor; the prompt is
 // rebuilt from disk before every question.
+
+/// What a profile is for. Each kind has its own system prompt (see `Prompt.system`); they share
+/// only the mechanics (injection rules, answer format, request modes), never facts or role.
+enum ProfileKind: String, Codable, CaseIterable, Identifiable {
+    /// A job interview: resume, backstory, vacancy.
+    case interview
+    /// Defending one's own lab, coursework or project before a teacher.
+    case defense
+    var id: String { rawValue }
+    var title: String { self == .interview ? L("Собеседование") : L("Защита работы") }
+}
 
 struct Profile: Codable, Identifiable, Hashable {
     var id: String
     var name: String
     var role: String = ""
+    var kind: ProfileKind = .interview
+    /// "auto" (the language the question was recognized in) | "uk" | "en" | "ru": only that one,
+    /// whatever the recognizer wrote. nil: the profile never chose, the old app-wide setting
+    /// applies (see `AppSettings.answerLanguage(for:)`).
+    var answerLanguage: String? = nil
+    var folders: [String] = []
 }
 
 private struct ProfileMeta: Decodable {
     var name: String?
     var role: String?
+    var kind: String?
+    var answerLanguage: String?
+    var folders: [String]?
 }
 
 enum ProfileField: String, CaseIterable, Identifiable {
@@ -219,6 +254,25 @@ enum ProfileField: String, CaseIterable, Identifiable {
         case .backstory: return L("Легенда")
         case .job: return L("Вакансия")
         case .notes: return L("Заметки")
+        }
+    }
+    /// The same four files, named for what they hold in a profile of this kind.
+    func title(_ kind: ProfileKind) -> String {
+        guard kind == .defense else { return title }
+        switch self {
+        case .resume: return L("Работа")
+        case .backstory: return L("Как делал")
+        case .job: return L("Задание")
+        case .notes: return L("Заметки")
+        }
+    }
+    func hint(_ kind: ProfileKind) -> String {
+        guard kind == .defense else { return hint }
+        switch self {
+        case .resume: return L("Сама работа, как её сдавал: отчёт, код, выводы. Это канон: цифры, методы и результаты не будут ему противоречить. Большие материалы удобнее добавить во вкладке «Папки».")
+        case .backstory: return L("Как делал и почему так: выбор метода и параметров, что не получалось и как исправил, что бы улучшил.")
+        case .job: return L("Условие задания, требования преподавателя, тема и предмет.")
+        case .notes: return L("Особые указания: на чём делать акцент, что уже спрашивали на прошлых защитах, тон.")
         }
     }
     var hint: String {
@@ -248,7 +302,9 @@ final class ProfileStore: ObservableObject {
             // have no id, or a stale one).
             let meta = d.appendingPathComponent("profile.json")
             if let data = try? Data(contentsOf: meta), let m = try? JSONDecoder().decode(ProfileMeta.self, from: data) {
-                out.append(Profile(id: d.lastPathComponent, name: m.name ?? d.lastPathComponent, role: m.role ?? ""))
+                out.append(Profile(id: d.lastPathComponent, name: m.name ?? d.lastPathComponent, role: m.role ?? "",
+                                   kind: m.kind.flatMap(ProfileKind.init(rawValue:)) ?? .interview,
+                                   answerLanguage: m.answerLanguage, folders: m.folders ?? []))
             } else {
                 out.append(Profile(id: d.lastPathComponent, name: d.lastPathComponent))
             }
@@ -261,7 +317,9 @@ final class ProfileStore: ObservableObject {
     @discardableResult
     func create(name: String, copying source: String? = nil) -> Profile {
         let id = "p-" + String(UUID().uuidString.prefix(8)).lowercased()
-        let p = Profile(id: id, name: name)
+        let p = Profile(id: id, name: name, kind: source.flatMap { profile($0)?.kind } ?? .interview,
+                        answerLanguage: source.flatMap { profile($0)?.answerLanguage },
+                        folders: source.flatMap { profile($0)?.folders } ?? [])
         saveMeta(p)
         for f in ProfileField.allCases {
             write(source.map { read($0, f) } ?? "", id, f)
@@ -279,7 +337,15 @@ final class ProfileStore: ObservableObject {
 
     func delete(_ id: String) {
         try? FileManager.default.trashItem(at: folder(id), resultingItemURL: nil)
+        try? FileManager.default.removeItem(at: KnowledgeSnapshot.root(for: id)) // a cache, rebuilt from the folders
         reload()
+    }
+
+    /// The candidate's folders for this profile, in the order they were added.
+    func setFolders(_ folders: [String], for id: String) {
+        guard var p = profile(id) else { return }
+        p.folders = folders
+        saveMeta(p)
     }
 
     func read(_ id: String, _ field: ProfileField) -> String {

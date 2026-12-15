@@ -5,19 +5,28 @@ import CoreImage
 /// Keeps our windows out of screen sharing and recordings.
 ///
 /// Measured on macOS 15.5 (04.11.2026): ScreenCaptureKit screenshot and stream frame (Chrome/Meet
-/// logged `SCStream` for its share; new Zoom and Teams use it too), `screencapture`, and the legacy
-/// `CGDisplayStream` that apps built with an older SDK still get at runtime:
+/// logged `SCStream` for its share, and so did Zoom 7.1.9 on 02.12.2026; Teams not checked),
+/// `screencapture`, and the legacy `CGDisplayStream` that apps built with an older SDK still get at
+/// runtime. On 02.12.2026, from a separate process (research/zoom-sck-leak):
 /// 1. `NSWindow.sharingType = .none`: ScreenCaptureKit leaves the window out (what is behind it
-///    shows). The legacy stream ignores it and shows the window, text and all. Apple documents
-///    the flag as legacy and says not to rely on it.
+///    shows). But a running display stream that gets `updateContentFilter` with a DIFFERENT filter
+///    shows every such window from then on (a macOS 15.5 bug, FB21115847; Zoom's capture process
+///    has that call), and the legacy stream ignores the flag. Apple documents it as legacy and
+///    says not to rely on it.
 /// 2. `CGSSetWindowCaptureExcludeShape` (SkyLight, undocumented, Chromium's screenshot protection,
 ///    crrev.com/c/5982882): it does not hide the window, every capture shows a flat grey rectangle
 ///    over its whole frame, transparent parts included, once applied to a window on screen. And
 ///    while any capture is running it paints that grey rectangle on the user's own display too:
 ///    the legacy stream (which applies no exclusions, so it shows what the display shows) gave a
 ///    grey plate exactly like the user's photo of their monitor during a Meet share.
+/// 3. `AVSampleBufferDisplayLayer.preventsCapture`, as the window content's mask (tried 02.12.2026):
+///    absent from every capture, but while ANY capture runs (a stream of the display, of another
+///    app's single window, the legacy stream) macOS takes protected content off the user's own
+///    display too, so the overlay vanished for the user exactly during a share. No API reports it
+///    (`outputObscuredDueToInsufficientExternalProtection` stayed false). Unusable.
 /// So the default is `sharingType` alone (as Cluely does): absent from ScreenCaptureKit captures,
-/// normal on the user's display. The cost: apps on the legacy stream see the window.
+/// normal on the user's display. The cost: the legacy stream, and a display stream after a filter
+/// change (the self-test's "after a filter change" line), see the window.
 ///
 /// The private symbol is looked up at runtime: if Apple removes it the app still runs.
 /// `Closy --stealth-test` and the self-test in Settings check the methods on this Mac.
@@ -45,7 +54,7 @@ enum Stealth {
         var id: String { rawValue }
         var title: String {
             switch self {
-            case .sharing: return L("sharingType = none (рекомендуется): в Meet, Zoom, Teams окна нет, у тебя на экране всё видно")
+            case .sharing: return L("sharingType = none (рекомендуется): в демонстрации обычно окна нет, у тебя на экране всё видно")
             case .both: return L("Оба слоя: во время демонстрации у тебя на экране окно СЕРОЕ, зато старые приложения тоже видят серое")
             case .excludeShape: return L("Только форма исключения: серый прямоугольник и у тебя, и у собеседника")
             case .off: return L("Не прятать (для проверки)")
@@ -104,6 +113,112 @@ enum Stealth {
         return setExcludeShape(mainConnection(), window.windowNumber, region) == 0
     }
 
+    // MARK: - Every window, and whether anyone is capturing
+
+    private typealias WatcherFn = @convention(c) () -> Bool
+    private typealias SetSharingFn = @convention(c) (UInt32, UInt32, UInt32) -> Int32
+    /// True while any app streams the screen (Zoom, Meet, a recorder): ScreenCaptureKit streams and
+    /// the legacy CGDisplayStream alike, from any process; false for one-off screenshots. Measured
+    /// on macOS 15.5, 02.12.2026; 14 µs a call.
+    private static let watcherPresent = sym("SLSIsScreenWatcherPresent", as: WatcherFn.self)
+    private static let setSharingState = sym("SLSSetWindowSharingState", as: SetSharingFn.self)
+
+    /// Windows that must stay capturable: the self-test's backdrop and control squares.
+    @MainActor static let exempt = NSHashTable<NSWindow>.weakObjects()
+    /// Set while the self-test runs its own stream, which is not a share.
+    @MainActor static var selfTesting = false
+    /// Called when a screen capture starts (true) or stops (false), after two polls agree.
+    @MainActor static var onCapture: ((Bool) -> Void)?
+    @MainActor private(set) static var captured = false
+    @MainActor private static var timer: Timer?
+    @MainActor private static var ticks = 0
+    @MainActor private static var pending: (value: Bool, count: Int) = (false, 0)
+    @MainActor private static var burstLeft = 0
+    @MainActor private static var noted = Set<String>()
+
+    /// Starts the guard: every 0.1 s each window of the app is kept out of capture, not only the
+    /// overlay and Settings. Pop-up menus (the pickers in Settings), tooltips, the folder picker and
+    /// alerts are windows of their own and are shared by default: an `NSPopupMenuWindow` comes up
+    /// with sharingType 1 (measured 02.12.2026). The timer runs in the common modes, so it also
+    /// fires while a menu is open; right after a menu opens it looks every 10 ms, because the menu's
+    /// window does not exist yet when the menu starts tracking.
+    @MainActor static func startGuard() {
+        guard timer == nil else { return }
+        let t = Timer(timeInterval: 0.1, repeats: true) { _ in MainActor.assumeIsolated { tick() } }
+        RunLoop.main.add(t, forMode: .common)
+        timer = t
+        // Posted on the main thread; handled right there (a queued block could wait for the menu).
+        NotificationCenter.default.addObserver(forName: NSMenu.didBeginTrackingNotification, object: nil, queue: nil) { _ in
+            MainActor.assumeIsolated { startBurst() }
+        }
+    }
+
+    @MainActor private static func tick() {
+        // Update capture state first, so hideAll sees it this same tick.
+        if ticks % 3 == 0, let watcherPresent {
+            let now = watcherPresent()
+            pending = pending.value == now ? (now, pending.count + 1) : (now, 1)
+            if pending.count >= 2, now != captured, !selfTesting {
+                captured = now
+                onCapture?(now)
+            }
+        }
+        ticks += 1
+        hideAll()
+        if captured, !selfTesting, ticks % 9 == 0 { verifyWithWindowServer() }
+    }
+
+    @MainActor private static func startBurst() {
+        guard burstLeft == 0 else { burstLeft = 50; return }
+        burstLeft = 50
+        let t = Timer(timeInterval: 0.01, repeats: true) { t in
+            MainActor.assumeIsolated {
+                burstLeft -= 1
+                if hideAll() > 0 || burstLeft <= 0 { burstLeft = 0; t.invalidate() }
+            }
+        }
+        RunLoop.main.add(t, forMode: .common)
+    }
+
+    /// Keeps every window of the app out of capture. The hard rule: **while a capture is actually
+    /// running, every window is hidden no matter the mode or the eye** — being visible in a live
+    /// share is never wanted, and this does not depend on the app flipping the mode in time.
+    /// Otherwise, hide only when the chosen mode uses `sharingType`. The self-test is the one
+    /// exception: it runs its own stream, and its `.off` case must stay visible, so during it only
+    /// the mode decides (its probe windows are exempt either way).
+    @MainActor @discardableResult private static func hideAll() -> Int {
+        guard (captured && !selfTesting) || mode.usesSharing else { return 0 }
+        var changed = 0
+        for w in NSApp.windows where w.sharingType != .none && !exempt.contains(w) {
+            w.sharingType = .none
+            changed += 1
+            note("hid \(type(of: w)) from capture")
+        }
+        return changed
+    }
+
+    /// While someone captures, asks WindowServer itself: every on-screen window of this process must
+    /// be "not shared" (kCGWindowSharingState 0). One that is not, and that AppKit does not list, is
+    /// set directly through SkyLight.
+    @MainActor private static func verifyWithWindowServer() {
+        let me = ProcessInfo.processInfo.processIdentifier
+        let skip = Set(exempt.allObjects.map(\.windowNumber))
+        let infos = CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as? [[String: Any]] ?? []
+        for info in infos where (info[kCGWindowOwnerPID as String] as? Int32) == me {
+            guard let wid = info[kCGWindowNumber as String] as? Int, !skip.contains(wid),
+                  let state = info[kCGWindowSharingState as String] as? Int, state != 0 else { continue }
+            var ok = false
+            if let mainConnection, let setSharingState { ok = setSharingState(mainConnection(), UInt32(wid), 0) == 0 }
+            note("window \(wid) (layer \(info[kCGWindowLayer as String] ?? "?")) was shared during a capture; \(ok ? "hidden" : "could NOT hide it")")
+        }
+    }
+
+    /// Each distinct message once per run, in the system log.
+    @MainActor private static func note(_ text: String) {
+        guard noted.insert(text).inserted else { return }
+        NSLog("Closy stealth: %@", text)
+    }
+
     // MARK: - Self-test
 
     struct TestResult {
@@ -154,8 +269,11 @@ enum Stealth {
                               NSColor(srgbRed: magenta.0, green: magenta.1, blue: magenta.2, alpha: 1), .screenSaver)
         let control = probe(NSRect(origin: CGPoint(x: mid.x + 40, y: mid.y - size.height / 2), size: size),
                             NSColor(srgbRed: orange.0, green: orange.1, blue: orange.2, alpha: 1), .screenSaver)
+        exempt.add(backdrop)
+        exempt.add(control)
         protect(protected, overlay: true)
-        defer { protected.orderOut(nil); control.orderOut(nil); backdrop.orderOut(nil) }
+        selfTesting = true
+        defer { protected.orderOut(nil); control.orderOut(nil); backdrop.orderOut(nil); selfTesting = false }
         // Re-applied once on screen, as the overlay does on every show: the exclude shape turns
         // into its grey rectangle only then, so a test without this would miss it.
         try? await Task.sleep(nanoseconds: 300_000_000)
@@ -200,6 +318,21 @@ enum Stealth {
             verdict(L("ScreenCaptureKit, скриншот (Zoom, Meet, Teams, QuickTime)"),
                     try? await SCScreenshotManager.captureImage(contentFilter: filter, configuration: cfg))
             verdict(L("ScreenCaptureKit, видеопоток (демонстрация экрана)"), await streamFrame(filter, cfg))
+            // Zoom's leak: a running display stream gets a different filter while the window redraws.
+            let me = ProcessInfo.processInfo.processIdentifier
+            let stand = content.applications.first { $0.bundleIdentifier == "com.apple.finder" }
+                ?? content.applications.first { $0.processID != me }
+            let before = SCContentFilter(display: display, excludingApplications: stand.map { [$0] } ?? [], exceptingWindows: [])
+            var flip = false
+            let redraw = Timer(timeInterval: 0.2, repeats: true) { _ in
+                MainActor.assumeIsolated {
+                    flip.toggle()
+                    protected.backgroundColor = NSColor(srgbRed: magenta.0, green: magenta.1, blue: flip ? magenta.2 - 0.04 : magenta.2, alpha: 1)
+                }
+            }
+            RunLoop.main.add(redraw, forMode: .common)
+            verdict(L("ScreenCaptureKit, видеопоток после смены фильтра (как Zoom)"), await frameAfterFilterChange(before, filter, cfg))
+            redraw.invalidate()
         } catch {
             r.ok = false
             r.lines.append("ScreenCaptureKit: \(error.localizedDescription)")
@@ -242,6 +375,45 @@ enum Stealth {
             let ci = CIImage(cvPixelBuffer: px)
             c.resume(returning: CIContext().createCGImage(ci, from: ci.extent))
         }
+    }
+
+    /// Keeps the latest complete frame.
+    private final class LatestFrame: NSObject, SCStreamOutput, @unchecked Sendable {
+        private let lock = NSLock()
+        private var last: CVPixelBuffer?
+        func stream(_ stream: SCStream, didOutputSampleBuffer sb: CMSampleBuffer, of type: SCStreamOutputType) {
+            guard type == .screen, let px = sb.imageBuffer,
+                  let att = CMSampleBufferGetSampleAttachmentsArray(sb, createIfNecessary: false) as? [[SCStreamFrameInfo: Any]],
+                  let raw = att.first?[.status] as? Int, SCFrameStatus(rawValue: raw) == .complete else { return }
+            lock.withLock { last = px }
+        }
+        func reset() { lock.withLock { last = nil } }
+        func image() -> CGImage? {
+            guard let px = lock.withLock({ last }) else { return nil }
+            let ci = CIImage(cvPixelBuffer: px)
+            return CIContext().createCGImage(ci, from: ci.extent)
+        }
+    }
+
+    /// A stream started with `before`, switched to `after` (measured 02.12.2026: from then on that
+    /// stream shows `sharingType = .none` windows), and a frame taken 1.5 s later.
+    private static func frameAfterFilterChange(_ before: SCContentFilter, _ after: SCContentFilter, _ cfg: SCStreamConfiguration) async -> CGImage? {
+        let grab = LatestFrame()
+        let stream = SCStream(filter: before, configuration: cfg, delegate: nil)
+        do {
+            try stream.addStreamOutput(grab, type: .screen, sampleHandlerQueue: .global())
+            try await stream.startCapture()
+            try await Task.sleep(nanoseconds: 700_000_000)
+            try await stream.updateContentFilter(after)
+            grab.reset()
+            try await Task.sleep(nanoseconds: 1_500_000_000)
+        } catch {
+            try? await stream.stopCapture()
+            return nil
+        }
+        let image = grab.image()
+        try? await stream.stopCapture()
+        return image
     }
 
     private static func streamFrame(_ filter: SCContentFilter, _ cfg: SCStreamConfiguration) async -> CGImage? {

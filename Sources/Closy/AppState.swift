@@ -99,6 +99,8 @@ final class AppState: ObservableObject {
         didSet { if settings != oldValue { if !replayMode { settings.save() }; settingsChanged(from: oldValue) } }
     }
     let profiles = ProfileStore()
+    /// The active profile's folders, scanned in the background (see `KnowledgeStore`).
+    let knowledge = KnowledgeStore()
 
     @Published private(set) var transcript: [TranscriptLine] = []
     @Published private(set) var liveThem = ""
@@ -119,12 +121,13 @@ final class AppState: ObservableObject {
     @Published var interactive = false
     @Published var overlayVisible = true
     /// Whether Closy shows up in a screen share (the eye on the command bar). Every launch starts
-    /// hidden, so a share never catches it by accident; showing it is always a deliberate click.
+    /// hidden, showing it takes a deliberate action (`shareEyeClicked`), and a share that starts
+    /// while it is shown hides it again (`screenCaptureChanged`). Every change goes to the session log.
     @Published var visibleInShare = false {
         didSet {
             guard visibleInShare != oldValue else { return }
             applyStealth()
-            flash(visibleInShare ? L("Closy ВИДНО на демонстрации экрана") : L("Closy скрыт от демонстрации экрана"))
+            diagnostic("share visibility: \(visibleInShare ? "VISIBLE" : "hidden")\(Stealth.captured ? " (a screen capture is running)" : "")")
         }
     }
     @Published private(set) var scrollCommand = ScrollCommand()
@@ -235,6 +238,8 @@ final class AppState: ObservableObject {
         agent.onEvent = { [weak self] in self?.handleAgent($0) }
         agent.onLog = { NSLog("Closy %@", $0) }
         agent.onAuth = { [weak self] in self?.auth = $0 }
+        knowledge.onChange = { [weak self] in self?.refreshPrompt() }
+        watchScreenCapture()
         for (seg, who) in [(themSegmenter, Speaker.them), (meSegmenter, Speaker.me)] {
             seg.endpointMs = settings.endpointMs
             seg.onEvent = { [weak self] event in
@@ -279,7 +284,9 @@ final class AppState: ObservableObject {
         if let p = activeProfile { for f in ProfileField.allCases { fields[f] = profiles.read(p.id, f) } }
         sttHints = Prompt.sttHints(fields)
         guard !snapshotMode else { return } // `--snapshot` renders views only: no agent, no Claude
-        agent.configure(system: Prompt.system(profile: activeProfile, fields: fields, settings: settings), settings: settings)
+        let files = knowledge.current(profile: activeProfile, budget: settings.knowledgeChars)
+        agent.configure(system: Prompt.system(profile: activeProfile, fields: fields, settings: settings, knowledge: files),
+                        settings: settings, files: files?.hasMore == true ? files?.root.path : nil)
     }
 
     /// After signing in to Claude Code or editing `.env`: re-checks the sign-in and starts a new
@@ -771,9 +778,10 @@ final class AppState: ObservableObject {
         let live = mode == .auto || liveThem.isEmpty ? nil : liveThem
         // Answer in the language the interviewer is speaking (Whisper's per-phrase detection),
         // unless Settings fix it. Typed requests keep the interview language too.
-        let language = settings.answerLanguage == "auto"
+        let fixed = settings.answerLanguage(for: activeProfile) // the profile's choice (Settings → Profile)
+        let language = fixed == "auto"
             ? (lines.last(where: { $0.speaker == .them })?.language ?? interviewLanguage)
-            : settings.answerLanguage
+            : fixed
         let text = Prompt.turn(mode: mode, interview: interviewMode, transcript: lines, live: live, instruction: instruction,
                                language: language, screenshots: shots.count, question: question, continued: continued,
                                previousOpener: lastOpener)
@@ -860,6 +868,13 @@ final class AppState: ObservableObject {
         case .thinking(let wire, let text):
             guard let i = answers.firstIndex(where: { $0.wire == wire }) else { return }
             answers[i].thinking += text
+        case .lookup(let wire, let tool, let what):
+            // Shown as the last line under "Думаю (умный)…", and it counts as a sign of life for
+            // the first-token watchdog: a lookup takes seconds before the first word.
+            guard let i = answers.firstIndex(where: { $0.wire == wire }) else { return }
+            let line = tool == "Read" ? L("читаю %@", what) : L("ищу в файлах: %@", what)
+            answers[i].thinking += (answers[i].thinking.isEmpty ? "" : "\n") + line
+            NSLog("Closy lookup %@ %@: %@", wire, tool, what)
         case .done(let wire, _, let ttft, let cancelled):
             guard let i = answers.firstIndex(where: { $0.wire == wire }) else { return }
             payloads[answers[i].id] = nil
@@ -990,8 +1005,54 @@ final class AppState: ObservableObject {
 
     /// Hidden: the hiding method from Settings → Stealth. Visible: no hiding at all, so every
     /// capture shows the windows like any other. Re-applies to the open windows at once.
+    ///
+    /// **The eye can never override a live share.** While a screen capture is actually running
+    /// (`Stealth.captured`), Closy is hidden no matter what `visibleInShare` says. The eye's
+    /// "show" only takes effect when nobody is capturing. `Stealth` enforces the same rule itself,
+    /// so hiding does not depend on this method being called in time.
     func applyStealth() {
-        Stealth.mode = visibleInShare ? .off : (Stealth.Mode(rawValue: settings.stealthMode).flatMap { $0 == .off ? nil : $0 } ?? .sharing)
+        let showInShare = visibleInShare && !Stealth.captured
+        Stealth.mode = showInShare ? .off : (Stealth.Mode(rawValue: settings.stealthMode).flatMap { $0 == .off ? nil : $0 } ?? .sharing)
+    }
+
+    /// The eye on the overlay. A click hides; showing takes ⌥-click AND no capture running. The eye
+    /// sits on the bar that drags the window, so a press meant to drag once switched Closy into a
+    /// share (02.12.2026, a teacher saw the overlay in a Zoom share). Now showing is impossible
+    /// while anyone is capturing the screen.
+    func shareEyeClicked() {
+        if visibleInShare { setVisibleInShare(false); return }
+        if Stealth.captured {
+            flash(L("Идёт демонстрация экрана — Closy показать нельзя"))
+            return
+        }
+        guard NSEvent.modifierFlags.contains(.option) else {
+            flash(L("Closy скрыт от демонстрации. Показать: ⌥ + клик по глазу"))
+            return
+        }
+        setVisibleInShare(true)
+    }
+
+    func setVisibleInShare(_ on: Bool) {
+        if on && Stealth.captured {
+            flash(L("Идёт демонстрация экрана — Closy показать нельзя"))
+            return
+        }
+        visibleInShare = on
+        flash(on ? L("Closy ВИДНО на демонстрации экрана") : L("Closy скрыт от демонстрации экрана"))
+    }
+
+    func watchScreenCapture() { Stealth.onCapture = { [weak self] in self?.screenCaptureChanged($0) } }
+
+    /// Someone started or stopped streaming the screen (Zoom, Meet, a recorder; see `Stealth`).
+    /// On start, Closy drops the "visible" state and re-hides; it never stays in a live share.
+    private func screenCaptureChanged(_ on: Bool) {
+        let wasVisible = visibleInShare
+        if on && visibleInShare { visibleInShare = false } // else the eye would pop back when it ends
+        applyStealth() // enforce hidden now; Stealth also enforces it on its own
+        diagnostic(on ? "screen capture started; Closy was \(wasVisible ? "VISIBLE, forced hidden" : "hidden")" : "screen capture stopped")
+        guard on else { return }
+        flash(wasVisible ? L("Идёт демонстрация экрана: Closy был виден, теперь скрыт")
+                         : L("Идёт демонстрация экрана: Closy скрыт"))
     }
 
     private func settingsChanged(from old: AppSettings) {

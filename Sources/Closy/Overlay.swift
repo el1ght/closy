@@ -379,11 +379,12 @@ struct OverlayView: View {
     }
 
     /// Is Closy in the screen share right now? A green crossed-out eye: hidden. A red eye, and a
-    /// red edge around the overlay: visible. One click switches, a notice says
-    /// what changed. No tooltip: it would be a separate window that a share does capture.
+    /// red edge around the overlay: visible. A click hides; showing takes ⌥-click, because the eye
+    /// is on the drag bar (see `AppState.shareEyeClicked`). A notice says what changed. No tooltip:
+    /// it would be a separate window.
     private var shareToggle: some View {
         let on = state.visibleInShare
-        return Button { state.visibleInShare.toggle() } label: {
+        return Button { state.shareEyeClicked() } label: {
             Image(systemName: on ? "eye.fill" : "eye.slash")
                 .font(.system(size: 12, weight: .semibold))
                 .foregroundStyle(on ? Palette.danger : Palette.live)

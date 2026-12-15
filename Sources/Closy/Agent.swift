@@ -9,6 +9,8 @@ final class AgentClient {
         case session(tier: String, model: String)
         case delta(id: String, text: String)
         case thinking(id: String, text: String)
+        /// The deep tier is looking something up in the profile's folders.
+        case lookup(id: String, tool: String, what: String)
         case done(id: String, ms: Int, ttft: Int, cancelled: Bool)
         case error(id: String?, message: String, kind: String?)
         case limits(UsageLimits)
@@ -97,7 +99,10 @@ final class AgentClient {
         do { try start(); onEvent?(.restarted) } catch { onEvent?(.error(id: nil, message: error.localizedDescription, kind: nil)) }
     }
 
-    func configure(system: String, settings: AppSettings) {
+    /// `files`: the plain-text mirror of the profile's folders when some of them are not in the
+    /// prompt. The deep tier then gets Read/Grep/Glob over it (sidecar/agent.mjs checks every call);
+    /// the fast tier never does: one lookup costs a model round trip or two, too slow for speech.
+    func configure(system: String, settings: AppSettings, files: String? = nil) {
         let cfg: [String: Any] = [
             "op": "configure",
             "system": system,
@@ -109,10 +114,11 @@ final class AgentClient {
                 // reasoned before behavioral stories, first word 2.2 s vs 0.9 s without, same
                 // quality (04.11.2026). The deep tier keeps adaptive thinking for code and screens.
                 "fast": ["model": settings.fastModel, "effort": settings.fastEffort, "thinking": false],
-                "deep": ["model": settings.deepModel, "effort": settings.deepEffort],
+                "deep": ["model": settings.deepModel, "effort": settings.deepEffort, "lookup": true],
             ],
             "claudePath": ToolPaths.claude ?? "",
             "cwd": AppPaths.agentCwd.path,
+            "files": files ?? "",
         ]
         if let old = configuration, NSDictionary(dictionary: old).isEqual(to: cfg) { return }
         configuration = cfg
@@ -153,6 +159,8 @@ final class AgentClient {
             case "session": onEvent?(.session(tier: obj["tier"] as? String ?? "", model: obj["model"] as? String ?? ""))
             case "delta": onEvent?(.delta(id: obj["id"] as? String ?? "", text: obj["text"] as? String ?? ""))
             case "thinking": onEvent?(.thinking(id: obj["id"] as? String ?? "", text: obj["text"] as? String ?? ""))
+            case "lookup":
+                onEvent?(.lookup(id: obj["id"] as? String ?? "", tool: obj["tool"] as? String ?? "", what: obj["what"] as? String ?? ""))
             case "done":
                 onEvent?(.done(id: obj["id"] as? String ?? "", ms: obj["ms"] as? Int ?? 0, ttft: obj["ttft"] as? Int ?? 0,
                                cancelled: obj["cancelled"] as? Bool ?? false))
